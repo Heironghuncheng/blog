@@ -23,7 +23,6 @@ github_note = "最近在做大模型推理系统、强化学习训练性能分�
 repos = 8
 followers = 19
 since = "2021"
-prs = 3
 
 [[education]]
 period = "2025.09 – 2028（预计）"

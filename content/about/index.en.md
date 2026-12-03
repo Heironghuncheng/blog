@@ -23,7 +23,6 @@ github_note = "Recently working on LLM inference systems, RL training performanc
 repos = 8
 followers = 19
 since = "2021"
-prs = 3
 
 [[education]]
 period = "2025.09 – 2028 (expected)"
