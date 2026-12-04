@@ -3,7 +3,7 @@ title: "开源 PR 复盘：Kinetic"
 date: 2026-11-25T22:00:00+08:00
 draft: false
 featuredImg: ""
-description: "两次 Kinetic PR 的复盘：流式 logprobs 对齐与 Phi-3 CPU 接入（未完待续）"
+description: "两次 Kinetic PR 的复盘：流式 logprobs 对齐与 Phi-3 CPU 接入"
 tags:
   - Kinetic
   - PR
@@ -16,7 +16,7 @@ mathjax: true
 comments: false
 ---
 
-这篇记录我给推理引擎 Kinetic 提的两个 PR：一个是修复流式与非流式 `logprobs` 不一致（PR #33），另一个是接入 Phi-3 CPU 支持（PR #39，目前仍在等待复测合入）。重点记录问题怎么定位、背后的原理和设计取舍、改动如何收敛，以及最后交付了什么。
+这篇记录我给推理引擎 Kinetic 提的两个 PR：一个是修复流式与非流式 `logprobs` 不一致（PR #33），另一个是接入 Phi-3 CPU 支持（[PR #39](https://github.com/Veloresearch/kinetic/pull/39)）。两个 PR 都已合入主分支。重点记录问题怎么定位、背后的原理和设计取舍、改动如何收敛，以及最后交付了什么。
 
 # PR #33：流式与非流式 logprobs 不一致
 
@@ -481,13 +481,13 @@ Kinetic 的 `CONTRIBUTING.md` 要求接入新模型家族时，用真实 GGUF �
 
 目前本地的 CPU release 构建、相关 crate 的单测、真实 GGUF 测试、格式检查以及全量 Clippy 都已经通过，只有和 llama.cpp 的默认 CPU 对照仍然没过。
 
-## 维护者反馈与当前状态
+## 维护者反馈与发版安排
 
 11 月 27 日，[维护者看完 diff 后给了回复](https://github.com/Veloresearch/kinetic/pull/39#issuecomment-7215253535)，认可 `phi3.rs` 的参数校验与零拷贝切片实现，也认同按架构挂载 Phi-3 分词规则的做法。他只提了两个不阻塞合并的改进建议：把 `Tokenizer::from_gguf()` 里的 `match` 抽成映射表方便后续扩展，同时保留 `tokenizer.stop_tokens()`。
 
-因为当时正在准备发 `0.1.1`，他不想在那个版本里动 tokenizer，计划先完成发版，再用微软的 Q4 GGUF 亲自复测一遍，之后把这个 PR 作为 `0.1.2` 的首项改动合入，CUDA 和 Vulkan 留给后续独立 PR。目前 `v0.1.1` 已经发布，我也同步了主分支，正在等维护者复测并合入。
+因为当时正在准备发 `0.1.1`，他不想在发版前动 tokenizer，计划等 `0.1.1` 发布后，用微软的 Q4 GGUF 复测，再把这个 PR 作为 `0.1.2` 的首项改动合入。CUDA 和 Vulkan 留给后续独立 PR。
 
-## 时间线与现状
+## 合入时间线
 
 - **11 月 21 日**：#33 合入，开始找下一个模型接入任务。
 - **11 月 23 日**：认领 #35；维护者回复三条线索；CPU 原型和 CUDA 实验开始。
@@ -496,8 +496,7 @@ Kinetic 的 `CONTRIBUTING.md` 要求接入新模型家族时，用真实 GGUF �
 - **11 月 26 日**：提交 `b834e7a` 和 `5912f54`，更新 PR 正文，最终把 PR 设为 Ready for review。
 - **11 月 27 日**：维护者回复，建议抽出 tokenizer 规则表，并说明发版安排。
 - **11 月 28 日**：`v0.1.1` 发布（UTC+8）。我提交规则表改动 `ff471ec`，用 `0ebdcd1` 合入上游主分支，复测后把这两个提交推到了 fork。
-
-截至 2026 年 11 月 28 日，PR #39 仍是 Open、非 Draft、未合并。PR 和 fork 分支都指向 `0ebdcd1`，相对同步时的上游 `main` 有 5 个提交、16 个改动文件。旧 head `5912f54` 的 CI 结果不能算在新提交上；新版的[远端检查](https://github.com/Veloresearch/kinetic/pull/39/checks)还没确认全部通过。
+- **12 月 4 日 02:59（UTC+8）**：维护者将 PR #39 合入 `main`，合并提交为 [`f482bad`](https://github.com/Veloresearch/kinetic/commit/f482bad3012e95a9f80766c971b51a111460ced4)。GitHub 显示 [9 项检查通过](https://github.com/Veloresearch/kinetic/pull/39/checks)。
 
 ## PR #39 复盘
 
@@ -507,10 +506,8 @@ Kinetic 的 `CONTRIBUTING.md` 要求接入新模型家族时，用真实 GGUF �
 
 PR 正文也是在我反复追问后才把边界交代清楚的。早期版本虽然提到了分词规则和 server 逻辑，但都混在实现说明里；直到后来单独拎出来写，才明确列出 `arch/phi3.rs` 和注册表之外到底动了哪些公共代码，并请维护者判断规则放在哪更合适。这些影响面信息本该在第一次触及共享代码时就摆到台面上，不该让维护者自己去翻 diff。
 
-动 tokenizer 之前，我也没留意仓库的发版节奏。26 日加上这部分改动，27 日维护者正好在准备 `0.1.1`。他认可按架构选择规则的做法，也明确说抽成映射表的建议不阻塞合并，但因为不想在 `0.1.1` 发版关口动 tokenizer，还是把整个 PR 排到了 `0.1.2`。实际代价主要是合入顺延到下个版本，外加一处映射表调整，属于正常的发版排期考量，没必要过度解读。
+动 tokenizer 之前，我也没留意仓库的发版节奏。26 日加上这部分改动，27 日维护者正好在准备 `0.1.1`。最后就是等 `0.1.1` 发完再合入，外加一处映射表调整，属于正常的发版排期考量，没必要过度解读。
 
 下次再接新模型，我会先把模型 PR 严格限制在 `arch/` 和注册表这条线上。确实要改公共 tokenizer 或 server 时，就单独拆 PR、带上回归测试，并在两个 PR 里写清依赖和合入顺序；模型还不能独立通过验收的话，就先保持 Draft。碰共享代码前，先看一眼 `CHANGELOG.md`、最近的 tag 和发版记录，发版窗口不清楚就直接问一句。
 
 Draft 阶段的沟通也可以做得更早。[维护者在 #35 曾建议早点开 Draft](https://github.com/Veloresearch/kinetic/issues/35#issuecomment-7095755489)，方便先看方向。我这次反而是先转了 Ready，才回 #35 请他看正文里几个还没定下来的问题。Draft 一时没人看，背后可能是维护者的评审或发版安排，干等判断不出原因。下次等了一段时间还没反馈，我会先在原 Issue 下简短更新进展、附上 Draft 链接，说清最需要他拍板的一个问题，再问现在适不适合转 Ready——方向没定之前，不用急着改状态。
-
-*PR #39 目前仍在等待维护者复测与合入，后续进展待更新（未完待续）。*
