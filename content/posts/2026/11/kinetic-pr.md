@@ -16,7 +16,7 @@ mathjax: true
 comments: false
 ---
 
-这篇记录我给推理引擎 Kinetic 提的两个 PR：一个是修复流式与非流式 `logprobs` 不一致（PR #33），另一个是接入 Phi-3 CPU 支持（[PR #39](https://github.com/Veloresearch/kinetic/pull/39)）。两个 PR 都已合入主分支。重点记录问题怎么定位、背后的原理和设计取舍、改动如何收敛，以及最后交付了什么。
+这篇记录我给推理引擎 Kinetic 提的两个 PR：一个是修复流式与非流式 `logprobs` 不一致（PR #33），另一个是接入 Phi-3 CPU 支持（[PR #39](https://github.com/Veloresearch/kinetic/pull/39)）。两个 PR 都已合入主分支。重点记录问题怎么定位、背后的原理和设计取舍、改动如何收敛，以及最后交付了什么。后续的 96 维 CUDA 注意力单独记在 [PR52 cuda实践]({{< relref "/posts/2026/12/pr52-cuda-practice.md" >}})。
 
 # PR #33：流式与非流式 logprobs 不一致
 
