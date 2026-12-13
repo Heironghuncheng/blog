@@ -187,8 +187,8 @@ name = "CV"
 url = "cv/"
 weight = 30
 
-# Expose the CV submodule to Hugo's asset pipeline so the portrait can be
-# resized and the two PDFs can be published as downloads. Declaring mounts
+# Mount only the general resumes from the private CV submodule. Keep the
+# virtual cv/ paths stable for the portrait and PDF downloads. Declaring mounts
 # replaces the defaults, so the standard mounts are listed explicitly.
 [module]
 [[module.mounts]]
@@ -213,15 +213,15 @@ target = "i18n"
 source = "archetypes"
 target = "archetypes"
 [[module.mounts]]
-source = "cv"
+source = "cv/简历/通用"
 target = "assets/cv"
 
 # The CV layout renders the resumes; expose only their relative assets here.
 [[module.mounts]]
-source = "cv"
+source = "cv/简历/通用"
 target = "static/zh/cv"
 files = ["styles.css", "xinquan_shao_bio.png"]
 [[module.mounts]]
-source = "cv"
+source = "cv/简历/通用"
 target = "static/en/cv"
 files = ["styles.css", "styles-en.css", "xinquan_shao_bio.png"]

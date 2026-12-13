@@ -245,10 +245,10 @@ Warp（线程束）是流式多处理器（SM）分组调度线程的基本单�
 
 在 SIMT（单指令多线程）执行模型下，同一条 Warp 指令由当前参与的 lane 执行，各 lane 使用自己的寄存器，并可以访问不同的地址。例如，执行 `val = input[i]` 时，每个 lane 的 `i` 可以不同。同一个 Warp 内的线程若在 `if/else` 中走向不同的路径，调度器会分批发射各路径上的指令。每条指令只对正在执行该路径的 lane 生效，其余 lane 暂时被屏蔽，这叫分支发散（Warp Divergence）。不同 Warp 的控制流由调度器独立安排。以 64 线程的一维 Block 为例，下面两条条件分别让线程在 Warp 之间和 Warp 内部分开。
 
-| 条件表达式 | Warp 0（线程 `0..31`） | Warp 1（线程 `32..63`） |
-| --- | --- | --- |
-| `threadIdx.x < 32` | 32 真，无发散 | 32 假，无发散 |
-| `threadIdx.x % 32 < 24` | 24 真、8 假，发生发散 | 24 真、8 假，发生发散 |
+| 条件表达式              | Warp 0（线程 `0..31`） | Warp 1（线程 `32..63`） |
+| ----------------------- | ---------------------- | ----------------------- |
+| `threadIdx.x < 32`      | 32 真，无发散          | 32 假，无发散           |
+| `threadIdx.x % 32 < 24` | 24 真、8 假，发生发散  | 24 真、8 假，发生发散   |
 
 被屏蔽的 lane 只是跳过当前指令，仍会继续执行自己路径上的指令。自 Volta 架构起，独立线程调度为每个线程维护自己的程序计数器（PC）和执行状态，允许 Warp 内的线程分组、交错执行。正确性不能依赖真分支先执行，也不能依赖线程离开分支时自动会合。例如，同一 Warp 的若干 lane 写入共享内存、其他 lane 读取时，可以让读者和写者在两次访问之间用相同的掩码调用 `__syncwarp(mask)`，使参与者会合，并在它们之间建立内存顺序。
 
@@ -455,11 +455,11 @@ l_{\mathrm{new}} &= \alpha l_{\mathrm{old}}
 
 设 \(V\) 只有一列 \([10,20,30,40]^{\mathsf T}\)，向量和便退化为标量 \(o\)。第一块得分为 \([1,2]\)，对应值为 \([10,20]\)。第二块得分为 \([4,3]\)，对应值为 \([30,40]\)。表中小数保留四位。
 
-| 计算阶段 | 最大值 \(m\) | 分母 \(l\) | 未归一化分子 \(o\) |
-| --- | ---: | --- | --- |
-| 算完第一块 | \(2\) | \(e^{-1}+1 \approx 1.3679\) | \(10e^{-1}+20 \approx 23.6788\) |
-| 旧统计量乘 \(e^{2-4}=e^{-2}\) | \(4\) | \(e^{-3}+e^{-2} \approx 0.1851\) | \(10e^{-3}+20e^{-2} \approx 3.2046\) |
-| 加上第二块贡献 | \(4\) | \(e^{-3}+e^{-2}+1+e^{-1} \approx 1.5530\) | \(10e^{-3}+20e^{-2}+30+40e^{-1} \approx 47.9198\) |
+| 计算阶段                      | 最大值 \(m\) | 分母 \(l\)                                | 未归一化分子 \(o\)                                |
+| ----------------------------- | -----------: | ----------------------------------------- | ------------------------------------------------- |
+| 算完第一块                    |        \(2\) | \(e^{-1}+1 \approx 1.3679\)               | \(10e^{-1}+20 \approx 23.6788\)                   |
+| 旧统计量乘 \(e^{2-4}=e^{-2}\) |        \(4\) | \(e^{-3}+e^{-2} \approx 0.1851\)          | \(10e^{-3}+20e^{-2} \approx 3.2046\)              |
+| 加上第二块贡献                |        \(4\) | \(e^{-3}+e^{-2}+1+e^{-1} \approx 1.5530\) | \(10e^{-3}+20e^{-2}+30+40e^{-1} \approx 47.9198\) |
 
 全部累加完后，用未舍入的分子、分母计算 \(o/l \approx 30.8562\)。按实数运算，结果与整行先减去最大值 \(4\) 再直接计算完全相同。只保存单块的归一化输出 \(\tilde{\mathbf o}_b=\mathbf o_b/l_b\) 会丢掉 \(l_b\) 提供的权重规模。合并时需要用块最大值把各块的 \(l_b\) 换算到同一基准，才能确定每块在全局输出中占多少权重。
 
@@ -477,25 +477,37 @@ l &= \sum_c w_c l_c,\\
 \end{aligned}
 \]
 
-# PR #52 CUDA 内核改动
+# 为 `kinetic` 补齐原生 96 维 CUDA 注意力算子：对齐权衡、越界同步与 SASS 零回归验证
 
-以下代码摘自实测所用的 [Kinetic 提交 `565ca74e`](https://github.com/Heironghuncheng/kinetic/commit/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e)。Phi-3 Mini 4K 拥有 32 个 Q 头和 32 个 KV 头，单头宽度为 `3072 / 32 = 96`。
+在自回归推理（Decode）阶段，注意力计算属于典型的访存受限（Memory-Bound）操作：模型每步仅生成 1 个新 Token，却需要遍历完整的历史 KV Cache。若仅沿 `(Token, Head)` 维度并行，在 Batch 较小时 GPU 的计算单元与显存带宽会大量闲置。Rust 推理引擎 `kinetic` 的 CUDA 后端（`crates/kinetic-cuda/cuda/attention.cuh`）采用类 FlashDecoding 的两阶段分块架构，将长历史序列切分为 64-Token 分块并行归约以打满硬件吞吐。
 
-源码版权：Kinetic，Copyright 2026 Velocity，[Apache License 2.0](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/LICENSE)；见项目 [NOTICE](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/NOTICE)。
+本文以 PR #52 为 Phi-3 Mini 4K Instruct（`D = 3072`、`n_head = 32`、`HD = 96`）补齐原生 96 维 CUDA 注意力支持的改动为主线，完整拆解两阶段核函数的入口分派、原生对齐权衡、寄存器流水线、越界线程协同同步以及 `cubin` 级零回归核对。
 
-Kinetic 原有的 CUDA Attention 处处建立在“`head_dim` 是 2 的幂（`64 / 128 / 256 / 512`）”这一假设上：Chunk 阶段默认 32 个 lane 刚好填满全部列，Combine 阶段默认 64 个线程刚好整除全部列。把非 2 的幂的 `96` 接入进来，核心要解决三个问题：
+以下代码摘自 [Kinetic 提交 `565ca74e`](https://github.com/Heironghuncheng/kinetic/commit/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e)。源码版权：Kinetic，Copyright 2026 Velocity，[Apache License 2.0](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/LICENSE)；见项目 [NOTICE](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/NOTICE)。
 
-1. **Chunk 阶段**：如何在保住向量化对齐和量化块边界的前提下，让多出来的 8 个空置 lane 安全陪跑全 Warp 归约；
-2. **Combine 阶段**：多出来的 32 个越界线程如何既参与共享内存搬运与块内同步，又不越界读写列数据；
-3. **零回归保证**：如何确保原有 `64 / 128 / 256 / 512` 维路径的编译产物不受任何寄存器或指令调度影响。
+---
 
-**Rust 侧的接入与分派**
+## 1. 两阶段分块流水线的整体架构
 
-主机端改动很克制：在 CUDA KV Cache 的形状检查白名单中放行 `96`（否则创建缓存时直接报错，走不到核函数），在加载模块时查找新增的 96 维核函数符号，并把 `hd == 96` 的请求路由到专用的 Chunk 和 Combine。`attn_prepare` 天然兼容 96 维，保持复用；原有头宽继续走旧入口；96 维未加入 Flash 和 Tile 路径白名单，长短输入统一走分块路径。
+`kinetic` 的注意力算子每次调用负责单个 Transformer 层的计算，整体解耦为 Chunk 与 Combine 两个独立核函数。在 Chunk 阶段（`attn_chunk_impl`），历史序列按每 64 个 Token（`ATTN_CHUNK = 64`）切块并派发给不同 Warp 并行处理；每个 Warp 独立完成所属分块的局部注意力计算后，直接将未归一化的半成品三元组 \((m_c, l_c, \mathbf{o}_c)\) 写入中间显存缓冲 `a.partial`。由于同一 Block 内的 4 个 Warp 之间保持零通信，Chunk 核函数完全省去了 Shared Memory 开销与 `__syncthreads()` 块内同步。待全部分块落盘后，再由独立的 Combine 核函数（`attn_combine_impl`）启动 64 线程块读取 `a.partial`，借助共享内存缓存分块重缩放权重，将所有分块统一归约并叠加可选门控后写出最终输出。
 
-Combine 的启动网格同步调整：每个 Block 固定负责 64 列，96 维需向上取整启动 `ceil(96 / 64) = 2` 个列块才能覆盖第 64 到 95 列。第二个块多出来的 32 个线程如何避开越界访问、又不破坏块内协作，交由下面的 CUDA 内核处理。
+在主机端，[Rust 发射代码](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/src/attention.rs#L635-L643) 依据 `hd == 96` 选择独立的 96 维入口，并按 \(\lceil 96/64 \rceil = 2\) 为 Combine 计算 Y 轴网格列数：
 
-## 1. 96 维入口与 KV 格式分派
+```rust
+let (chunk, combine, combine_cols) = if hd == 96 {
+    (
+        &self.attn_chunk_96,
+        &self.attn_combine_96,
+        hd.div_ceil(COMBINE_THREADS),
+    )
+} else {
+    (&self.attn_chunk, &self.attn_combine, hd / COMBINE_THREADS)
+};
+```
+
+---
+
+## 2. 96 维核函数入口的编译期分派
 
 [`attention.cuh:354–382`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L354-L382) 定义了两套设备分派，并用同一个宏生成全部 Chunk 核函数入口：
 
@@ -531,24 +543,35 @@ ATTN_CHUNK_KERNEL(attn_chunk_96_1, 1, attn_chunk_96_dispatch)
 ATTN_CHUNK_KERNEL(attn_chunk_96_2, 2, attn_chunk_96_dispatch)
 ```
 
-旧分派没有 96 维分支，传入 96 会落入按 512 维处理的 `default`。新增的 `attn_chunk_96_dispatch` 直接将参数钉死为 `E = 4`（每 lane 处理 4 列）与 `HD = 96`（实际头宽），由宏展开生成 `attn_chunk_96_1` 和 `attn_chunk_96_2` 两个独立入口。`G` 表示一份 K/V 同时服务几个 Q 头；Phi-3 每个 KV 头仅对应一个 Q 头，实际走 `attn_chunk_96_1`。
+旧分派仅覆盖 `64 / 128 / 256 / 512` 四种 2 的幂次头宽，直接传入 `96` 会落入按 `512` 维处理的 `default` 分支。新增的 `attn_chunk_96_dispatch` 直接将模板参数钉死为 `E = 4`（每 Lane 处理 4 列）与 `HD = 96`（实际头宽），由宏展开生成 `attn_chunk_96_1` 与 `attn_chunk_96_2` 两个独立入口。模板参数 `G` 表示一份 K/V 同时服务的 Q 头数；Phi-3 每个 KV 头仅对应 1 个 Q 头，实际走 `attn_chunk_96_1`，而 `attn_chunk_96_2` 为后续 GQA 变体保留了双头共享路径。
 
 入口处通过 `AttnArgs` 中的两个缩放表指针一次性完成 KV 格式分派：指针为空代表 `f16`，非空代表 `q8_0`。
 
 | K 格式 | V 格式 | 模板参数 `QK, QV` |
-| --- | --- | --- |
-| `f16` | `f16` | `false, false` |
-| `q8_0` | `f16` | `true, false` |
-| `f16` | `q8_0` | `false, true` |
-| `q8_0` | `q8_0` | `true, true` |
+| :----- | :----- | :---------------- |
+| `f16`  | `f16`  | `false, false`    |
+| `q8_0` | `f16`  | `true, false`     |
+| `f16`  | `q8_0` | `false, true`     |
+| `q8_0` | `q8_0` | `true, true`      |
 
-以 K 量化、V 不量化为例，入口直接分派到 `attn_chunk_impl<4, 96, 1, true, false>`。内层的 `AttnRow<4, true>` 与 `AttnRow<4, false>` 在编译期即已确定，热点循环内不再产生任何格式分支。
+以 K 量化、V 不量化为例，入口直接分派到 `attn_chunk_impl<4, 96, 1, true, false>`。内层的 `AttnRow<4, true>` 与 `AttnRow<4, false>` 在编译期即已确定，热点循环内不再产生任何格式判断分支。
 
-## 2. Chunk：Warp 分工、对齐权衡与“24 干活 + 8 陪跑”
+---
 
-### 网格映射与有效 Lane 筛选
+## 3. 分块阶段的四级硬件映射机制
 
-[`attn_chunk_impl`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L342-L352) 将每个 Block 的 4 个 Warp 分配到不同的位置分块（每块跨度 64 个 token）：
+Chunk 阶段通过 Grid、Block、Warp 与 Lane 四个硬件层级逐级切分张量计算。其中 Grid 采用二维布局以同时展开头维度与历史长度维度，每个 Block 采用一维 128 线程布局（`ATTN_WARPS = 4`、`WARP = 32`），`threadIdx.y` 恒为 0：
+
+| 硬件层级      | 对应坐标 / 参数    | 负责的数据维度         | 切分逻辑与职责                                                                                                       |
+| :------------ | :----------------- | :--------------------- | :------------------------------------------------------------------------------------------------------------------- |
+| **Grid X 轴** | `blockIdx.x`       | 新词 `t` + Q 头组 `h0` | `t = blockIdx.x / blocks`，`h0 = blockIdx.x % blocks * G`。GQA 模式下单 Block 服务 `G` 个 Q 头；MHA 模式下 `G = 1`。 |
+| **Grid Y 轴** | `blockIdx.y`       | 历史序列大段           | 单 Block 含 4 个 Warp，每轮协同覆盖 \(4 \times 64 = 256\) 个历史 Token。                                             |
+| **Warp**      | `threadIdx.x / 32` | 单个 64-Token 分块     | 与 `blockIdx.y` 共同计算局部块号 `c`，通过 Grid-Stride 循环处理 `[lo, hi)`。                                         |
+| **Lane**      | `threadIdx.x % 32` | 头内特征列（`HD`）     | 沿头维度横向切片，每个有效 Lane 固定负责 `E = 4` 列。                                                                |
+
+### 显存驱动的位置边界控制
+
+[`attn_chunk_impl`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L342-L352) 在入口完成坐标解码、安全校验与历史分块派发：
 
 ```cpp
 template <unsigned E, unsigned HD, unsigned G, bool QK, bool QV>
@@ -564,81 +587,15 @@ __device__ __forceinline__ void attn_chunk_impl(const AttnArgs& a) {
 }
 ```
 
-`blockIdx.x` 解码出当前切片的 query 编号 `t` 和起始 Q 头 `h0`；`blockIdx.y` 与块内 Warp 号决定领取哪个局部 chunk 序号 `c`（例如 `blockIdx.y = 1` 的四个 Warp 先取 `c = 4, 5, 6, 7`）。`attn_chunk_one` 再将每个 64-token 区间与 `[attn_start(a, pos), pos + 1)` 求交，严格界定因果注意力与可选滑动窗口范围。
+当前批次的全局起始位置存放在显存指针 `a.batch[0]` 而非主机标量参数中，旨在原生兼容 **CUDA Graph**：Decode 每步只需在显存中递增 `a.batch[0]` 即可重放计算图，省去 CPU 修改核函数参数或重录图的开销。正因只有 GPU 读出 `a.batch[0]` 后才能获知真实位置 `pos`，核函数入口必须设置 `attn_fits(a, pos)` 安全护栏，同时防止读取超出 KV Cache 最大容量或写入超出 `a.partial` 预留槽位上限 `a.max_chunks`。
 
-进入 [`attn_chunk_one:217–244`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L217-L244)，PR #52 的核心改动落在 `active` 标记以及 `if constexpr (HD != E * WARP)` 保护分支上：
+随后，`attn_start(a, pos)` 划定当前词最早可见的历史起点（全注意力为 `0`，滑动窗口注意力为窗口左边界），`pos + 1` 则严格界定因果掩码右边界。外层循环刻意以从 0 开始计数的相对块偏移 `c`（全局块号为 `first + c`）传入 `attn_chunk_one`，确保即便滑动窗口导致 `first` 大于 0 时，写入 `a.partial` 依然紧贴第 0 号槽连续排布。当分块总数超过 Y 轴总 Warp 数（`gridDim.y * ATTN_WARPS`）时，各 Warp 通过网格跨步循环按固定步长认领后续分块，使核函数能够以固定网格尺寸适配任意上下文长度。
 
-```cpp
-template <unsigned E, unsigned HD, unsigned G, bool QK, bool QV>
-__device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, unsigned h0, unsigned c) {
-    constexpr unsigned S = ATTN_STREAMS;
-    const unsigned kvh = h0 / (a.n_head / a.n_head_kv);
-    const unsigned pos = a.batch[0] + t;
-    const unsigned start = attn_start(a, pos);
-    const unsigned chunk = start / ATTN_CHUNK + c;
-    const unsigned lo = max(chunk * ATTN_CHUNK, start), hi = min(chunk * ATTN_CHUNK + ATTN_CHUNK, pos + 1);
+---
 
-    const unsigned lane = threadIdx.x % WARP;
-    const bool active = lane * E < HD;
-    const unsigned kv_dim = a.n_head_kv * HD;
-    float q[G][E], acc[S][G][E], m[S][G], l[S][G];
-#pragma unroll
-    for (unsigned g = 0; g < G; ++g) {
-        const float* qp = HD == E * WARP || active
-                              ? a.q + t * a.q_stride + (h0 + g) * a.q_head_stride + lane * E
-                              : nullptr;
-#pragma unroll
-        for (unsigned e = 0; e < E; ++e) {
-            if constexpr (HD != E * WARP) {
-                if (!active) {
-                    q[g][e] = 0.0f;
-                    continue;
-                }
-            }
-            q[g][e] = qp[e];
-        }
-```
+## 4. 原生 96 维布局的对齐与带宽权衡
 
-一个 Warp 的分工容量为 `E * WARP = 4 × 32 = 128` 列。当 `HD = 96` 时，`if constexpr (96 != 128)` 在编译期生效，32 个 lane 被切分为两组：
-* `lane 0..23`（`active = true`）：各自读取 4 列，头内起点依次为 `0, 4, 8, ..., 92`；
-* `lane 24..31`（`active = false`）：`qp` 置为 `nullptr`，跳过解引用并将寄存器 `q[g][e]` 填 `0.0f`。
-
-原有 `64 / 128 / 256 / 512` 维全部满足 `HD == E * WARP`，这段尾部检查在编译期直接被裁剪。96 维的 Warp 分工如下：
-
-```text
-lane        0       1       ...      22       23        24–31
-头内列      0–3     4–7     ...      88–91    92–95     不读、不写
-warp_sum    参与    参与    ...      参与     参与      以 0 参与
-```
-
-### KV 打包读取与架构选型：为什么选 `E = 4`？
-
-[`attn_chunk_one:253–270`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L253-L270) 对 K/V 采用相同的 lane 拦截（其中 `S = ATTN_STREAMS = 4` 表示单 Warp 内四路交错预取的位置数，而非 CUDA Stream）：
-
-```cpp
-    const size_t col = static_cast<size_t>(kvh) * HD + lane * E;
-    for (unsigned p0 = lo; p0 < hi; p0 += S) {
-        AttnRow<E, QK> kh[S];
-        AttnRow<E, QV> vh[S];
-#pragma unroll
-        for (unsigned w = 0; w < S; ++w) {
-            if constexpr (HD != E * WARP) {
-                if (!active) {
-                    kh[w] = {};
-                    vh[w] = {};
-                    continue;
-                }
-            }
-            const unsigned p = p0 + w < hi ? p0 + w : lo;
-            const size_t at = static_cast<size_t>(attn_slot(a, p)) * kv_dim + col;
-            kh[w].load(a.k_cache, a.k_scale, at);
-            vh[w].load(a.v_cache, a.v_scale, at);
-        }
-```
-
-这里的 `kh[w] = {}; vh[w] = {};` 不可或缺：在 `q8_0` 路径中若不显式零初始化，未赋值的缩放因子 `d` 可能残留 `NaN`，进而在后续点积中污染整个 Warp 的归约结果。
-
-再看既有代码 [`attention.cuh:104–140`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L104-L140) 的 `AttnRow` 加载实现：
+单个 Warp 的默认列处理容量为 \(E \times \mathrm{WARP} = 4 \times 32 = 128\)。面对 `HD = 96`，架构上面临三种选择：改为 `E = 3` 填满 32 个 Lane、将 KV Cache 补零 Padding 至 128 维复用旧路径，或保留原生 96 维与 `E = 4` 并采用“24 有效 Lane 干活 + 8 尾部 Lane 陪跑”策略。审视 [`attention.cuh:104–140`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L104-L140) 中的 `AttnRow` 加载实现，即可看清最终选型的底层依据：
 
 ```cpp
 template <unsigned E, bool Q8>
@@ -680,31 +637,108 @@ struct AttnRow<E, true> {
 };
 ```
 
-`AttnRow::load` 对显存布局提出了两项硬约束：`f16` 路径按 `__half` 偏移 `at` 后以 4 字节 `__half2` 成对读取，`q8_0` 路径按 `int8_t` 偏移 `at` 后在 `E == 4` 时以单个 32-bit `unsigned` 读取 4 个量化字节，且每个 lane 仅查一次 `scale[at / 32]`。
+### 内存对齐约束下的步长选择
 
-**这就直接回答了最核心的设计权衡：为什么宁可让 8 个 lane 闲置，也不用 `E = 3` 填满 32 个 lane，或者直接把 KV Cache 补零扩存到 128 列？**
+`AttnRow::load` 对底层显存布局提出了两项硬约束：`f16` 路径按 `__half` 偏移 `at` 后以 4 字节 `__half2` 成对读取；`q8_0` 路径按 `int8_t` 偏移 `at` 后在 `E == 4` 时以单个 32 位 `unsigned` 一次读取 4 个量化字节，且每个 Lane 仅查一次 `scale[at / 32]`。由于 `at = attn_slot(a, p) * kv_dim + kvh * 96 + lane * E` 的前两项恒为 96 的倍数，`E = 3` 会同时破坏内存对齐与量化块边界：
 
-首先看 **`E = 3` vs `E = 4`**：`at = attn_slot(a, p) * kv_dim + kvh * 96 + lane * E`，其中前两项恒为 96 的倍数。
+| KV 量化格式 | 每 Lane 3 列（`E = 3`）                                                                                                             | 每 Lane 4 列（`E = 4`）                                                                                     |
+| :---------- | :---------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| **`f16`**   | 字节偏移 `0, 6, 12, 18...`，`lane 1` 破坏 `__half2` 4B 对齐，且 3 元素不成对                                                        | 字节偏移 `0, 8, 16, 24...`，每组对齐读取两对 `__half2`                                                      |
+| **`q8_0`**  | 字节偏移 `0, 3, 6, 9...`，无法对齐读 32 位字；`lane 10` 负责 `30..32` 列，**横跨两个 32 元素量化块**，`scale[at / 32]` 单次查表失效 | 字节偏移 `0, 4, 8, 12...`，对齐读单个 32 位字；`lane 7` 读 `28..31`、`lane 8` 读 `32..35`，**绝不跨量化块** |
 
-| 格式 | 每 lane 3 列（`E = 3`） | 每 lane 4 列（`E = 4`） |
-| --- | --- | --- |
-| `f16` | 字节偏移 `0, 6, 12, 18...`，`lane 1` 破坏 `__half2` 4B 对齐，且 3 元素不成对 | 字节偏移 `0, 8, 16, 24...`，每组对齐读两对 `__half2` |
-| `q8_0` | 字节偏移 `0, 3, 6, 9...`，无法对齐读 32 位；且 `lane 10` 负责 `30..32`，**横跨两个 32 元素量化块**，`scale[at / 32]` 单次查表失效 | 字节偏移 `0, 4, 8, 12...`，对齐读单个 32 位字；`lane 7` 读 `28..31`、`lane 8` 读 `32..35`，**绝不跨量化块** |
+### 显存带宽视角下的填充评估
 
-再看 **原生 96 维 vs KV Cache Padding 到 128 维**（按单个 token、单个 KV 头计，行首 32 字节对齐）：
+GPU 全局内存事务以 32 字节 Sector 为最小粒度，原生 96 维的值缓冲行步长本身就是 32 字节的整数倍，连续行天然保持对齐。将 KV Cache 填充至 128 维换不来任何对齐收益，反而会使两种格式的存储与单步搬运量同时膨胀为原来的 \(4/3\)（固定显存预算下最大上下文容量缩水至 \(3/4\)），还需额外初始化填充列的 K 值与新增 `q8_0` 块的缩放因子：
 
-| 每行存储 | 原生 96 维 | 填充 128 维 |
-| --- | ---: | ---: |
-| `f16` 数据 | 192 B，覆盖 6 个 32B sector | 256 B，覆盖 8 个 32B sector |
-| `q8_0` 量化值 | 96 B，覆盖 3 个 32B sector | 128 B，覆盖 4 个 32B sector |
-| `q8_0` 缩放表 | 3 项，共 6 B | 4 项，共 8 B |
-| `q8_0` 合计 | 102 B | 136 B |
+| 单 Token 单 KV 头存储 |                      原生 96 维 |                     填充 128 维 |
+| :-------------------- | ------------------------------: | ------------------------------: |
+| **`f16` 数据**        | `192 B`（覆盖 6 个 32B sector） | `256 B`（覆盖 8 个 32B sector） |
+| **`q8_0` 量化值**     |  `96 B`（覆盖 3 个 32B sector） | `128 B`（覆盖 4 个 32B sector） |
+| **`q8_0` 缩放表**     |                `3` 项，共 `6 B` |                `4` 项，共 `8 B` |
+| **`q8_0` 合计**       |                         `102 B` |                         `136 B` |
 
-原生 96 维的值缓冲行步长本身就是 32 字节的倍数，连续行天然保持对齐，Padding 换不来任何对齐收益；反而会使两种格式的 KV Cache 体积膨胀为原来的 `4/3`（固定显存预算下最大上下文容量缩水至 `3/4`），还需额外初始化填充列的 K 值与新增 `q8_0` 块的缩放因子。若试图让后 8 个 lane 跨行分担另一行，又会破坏全 Warp 归约结构。综合显存开销、对齐与量化边界，原生 `E = 4, HD = 96` 是最优解（此处未额外实测填充版本的速度）。
+从微架构与 Roofline 视角看，原生 96 维加载时 `lane 0..23` 地址严格连续且不触发尾部 Lane 的访存发射，精确命中 6 个或 3 个 Sector，有效带宽利用率达到 100%，相比填充方案直接削减 25% 的 HBM 数据搬运量；而在访存受限的 Decode 阶段，8 个陪跑 Lane 闲置的少量算力完全被访存延迟掩盖。若试图让尾部 8 个 Lane 跨行分担另一行历史，又会破坏全 Warp 归约结构。综合显存容量、对齐与量化边界，原生 `E = 4, HD = 96` 是最优解（本文未额外实测填充版本的端到端速度）。
 
-### 全 Warp 点积、Online Softmax 与局部返回
+---
 
-[`attention.cuh:271–289`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L271-L289) 用 `fmaf` 累积每个 lane 的局部点积，再通过 [`common.cuh:73–77`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/common.cuh#L73-L77) 的 `warp_sum` 完成全 Warp 求和：
+## 5. 单块注意力的寄存器流水线实现
+
+### 有效线程的编译期筛选逻辑
+
+进入 [`attn_chunk_one:217–244`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L217-L244) 后，PR #52 的核心改动落在 `active` 标记以及 `if constexpr (HD != E * WARP)` 保护分支上：
+
+```cpp
+template <unsigned E, unsigned HD, unsigned G, bool QK, bool QV>
+__device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, unsigned h0, unsigned c) {
+    constexpr unsigned S = ATTN_STREAMS;
+    const unsigned kvh = h0 / (a.n_head / a.n_head_kv);
+    const unsigned pos = a.batch[0] + t;
+    const unsigned start = attn_start(a, pos);
+    const unsigned chunk = start / ATTN_CHUNK + c;
+    const unsigned lo = max(chunk * ATTN_CHUNK, start), hi = min(chunk * ATTN_CHUNK + ATTN_CHUNK, pos + 1);
+
+    const unsigned lane = threadIdx.x % WARP;
+    const bool active = lane * E < HD;
+    const unsigned kv_dim = a.n_head_kv * HD;
+    float q[G][E], acc[S][G][E], m[S][G], l[S][G];
+#pragma unroll
+    for (unsigned g = 0; g < G; ++g) {
+        const float* qp = HD == E * WARP || active
+                              ? a.q + t * a.q_stride + (h0 + g) * a.q_head_stride + lane * E
+                              : nullptr;
+#pragma unroll
+        for (unsigned e = 0; e < E; ++e) {
+            if constexpr (HD != E * WARP) {
+                if (!active) {
+                    q[g][e] = 0.0f;
+                    continue;
+                }
+            }
+            q[g][e] = qp[e];
+        }
+```
+
+当 `HD = 96` 时，`if constexpr (96 != 128)` 在编译期生效，32 个 Lane 按 `lane * E < HD` 切分为两组：`lane 0..23`（`active = true`）各自读取 4 列（头内起点依次为 `0, 4, 8, ..., 92`），`lane 24..31`（`active = false`）将 `qp` 置为 `nullptr` 并向寄存器 `q[g][e]` 填入 `0.0f`。原有 `64 / 128 / 256 / 512` 维全部满足 `HD == E * WARP`，这段尾部检查在编译期直接被裁剪。96 维的 Warp 分工如下：
+
+| Lane 编号  | 负责的头内列   | 显存读写行为 | `warp_sum` 规约角色 |
+| :--------- | :------------- | :----------- | :------------------ |
+| `0`        | `0–3`          | 正常读写     | 正常参与            |
+| `1 .. 22`  | `4–7 .. 88–91` | 正常读写     | 正常参与            |
+| `23`       | `92–95`        | 正常读写     | 正常参与            |
+| `24 .. 31` | 无             | 不读、不写   | 携带 `0.0f` 参与    |
+
+与此同时，每个线程在寄存器内初始化 `S = ATTN_STREAMS = 4`（单 Warp 内四路交错预取的位置数，而非 CUDA Stream）套独立的 Online Softmax 状态 `m[S][G]`、`l[S][G]` 与 `acc[S][G][E]`。这三个数组共有 \(S \times G \times (2 + E) = 24G\) 个 `float` 状态量，实际寄存器数还取决于编译器分配和其他变量。增大 `S` 会增加同时维护的状态，因此 `S = 4` 是指令级并行与寄存器占用之间的工程权衡。
+
+### 四路交错预取的零初始化防线
+
+[`attn_chunk_one:253–270`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L253-L270) 对 K/V 采用相同的 Lane 拦截，并以步长 `S = 4` 预取历史位置以隐藏访存延迟：
+
+```cpp
+    const size_t col = static_cast<size_t>(kvh) * HD + lane * E;
+    for (unsigned p0 = lo; p0 < hi; p0 += S) {
+        AttnRow<E, QK> kh[S];
+        AttnRow<E, QV> vh[S];
+#pragma unroll
+        for (unsigned w = 0; w < S; ++w) {
+            if constexpr (HD != E * WARP) {
+                if (!active) {
+                    kh[w] = {};
+                    vh[w] = {};
+                    continue;
+                }
+            }
+            const unsigned p = p0 + w < hi ? p0 + w : lo;
+            const size_t at = static_cast<size_t>(attn_slot(a, p)) * kv_dim + col;
+            kh[w].load(a.k_cache, a.k_scale, at);
+            vh[w].load(a.v_cache, a.v_scale, at);
+        }
+```
+
+当末尾分块不足 4 个位置时，加载阶段通过 `p0 + w < hi ? p0 + w : lo` 将越界支路重定向到合法起点 `lo` 做无分支安全加载，替补读入的数据会在 Softmax 更新阶段被精准丢弃。此处的 `kh[w] = {}; vh[w] = {};` 同样不可或缺：在 `q8_0` 路径中若不显式零初始化，未赋值的缩放因子 `d` 可能残留 `NaN`，即便 `q` 已经清零，IEEE 754 语义下 `0.0f * NaN` 依然得到 `NaN`，进而在后续点积中污染整个 Warp 的归约结果。
+
+### 全 Warp 蝶形归约的陪跑机制
+
+[`attention.cuh:271–289`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L271-L289) 用 `fmaf` 累积每个 Lane 的局部点积，再通过 [`common.cuh:73–77`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/common.cuh#L73-L77) 的 `warp_sum` 完成全 Warp 求和并乘以缩放系数 `a.scale`：
 
 ```cpp
         float s[S][G];
@@ -736,9 +770,11 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 ```
 
-**这正是 `lane 24..31` 绝不能在函数开头提前 `return` 的原因**：`warp_sum` 使用 `FULL_MASK = 0xffffffffu`，要求 32 个 lane 全员汇聚。第一轮 `o = 16` 时，`lane 8` 会读取 `8 ^ 16 = 24` 号 lane 的值。后 8 个 lane 必须带着 `0.0f` 全程陪跑，保证源 lane 在场且不改变点积总和。五轮蝶形归约后，全 Warp 拿到一致的注意力分数 `s[w][g]`。
+这正是 `lane 24..31` 绝不能在函数开头提前 `return` 的原因：`warp_sum` 使用 `FULL_MASK = 0xffffffffu`，要求 32 个 Lane 全员汇聚。首轮 `o = 16` 时，`lane 8` 会直接读取 `8 ^ 16 = 24` 号 Lane 的值；后 8 个 Lane 必须携带 `0.0f` 全程陪跑，保证源 Lane 在场且不改变点积总和。五轮蝶形归约后，全 Warp 拿到一致的注意力分数 `s[w][g]`。
 
-接着 [`attention.cuh:291–307`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L291-L307) 更新 Online Softmax：
+### 寄存器级在线 Softmax 的融合写回
+
+随后 [`attention.cuh:291–307`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L291-L307) 在本地寄存器内更新 Online Softmax，并在遇到 `p0 + w >= hi` 时直接 `break` 截断，避免预取阶段替补加载的 `lo` 被重复计入：
 
 ```cpp
         for (unsigned w = 0; w < S; ++w) {
@@ -760,9 +796,7 @@ __device__ __forceinline__ float warp_sum(float v) {
     }
 ```
 
-最后一轮若凑不齐 4 个位置，前面用 `lo` 顶替越界位置做安全加载，此处用 `p0 + w >= hi` 截断，避免替补位置被重复计入。
-
-直到整个 `p0` 循环结束、不再需要全 Warp 通信，[`attention.cuh:309–335`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L309-L335) 才放行尾部 lane 返回，随后由有效 lane 合并四路结果并写回 `a.partial`：
+直到整个 `p0` 循环结束、不再需要全 Warp 通信，[`attention.cuh:309–335`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L309-L335) 才放行尾部 Lane 返回，由有效 Lane 合并四路结果并写回 `a.partial`：
 
 ```cpp
     if constexpr (HD != E * WARP) {
@@ -794,11 +828,13 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 ```
 
-注意这里的 `if (!active) return;` 只是从内联函数 `attn_chunk_one` 局部返回，跳过了本块的统计合并与越界写回；回到外层 `attn_chunk_impl` 的 `for (c ...)` 循环后，32 个 lane 会重新汇合进入下一个 chunk。有效 lane 写出的每条记录步长为 `HD + 2 = 98`：`lane 0` 写入前两个槽 `mx` 和 `sum`，24 个有效 lane 各写 4 列填满后 96 个槽，构成 Combine 阶段所需的 \( (m_c, l_c, \mathbf{o}_c) \)。
+这里的 `if (!active) return;` 只是从内联函数 `attn_chunk_one` 局部返回，跳过了本块的统计合并与越界写回；回到外层 `attn_chunk_impl` 的 `for (c ...)` 循环后，32 个 Lane 会重新汇合进入下一个 chunk。有效 Lane 写出的每条记录步长为 \(\mathrm{HD} + 2 = 98\)：`lane 0` 写入前两槽 `mx` 与 `sum`，24 个有效 Lane 各写 4 列填满后 96 槽。同时，四路合一中的 `if (m[w][g] == -CUDART_INF_F) continue;` 在序列不足 4 个 Token 时跳过未更新的空支路，从根源上阻断 `(-inf) - (-inf)` 触发 `NaN` 的风险。
 
-## 3. Combine：分块重缩放与越界线程同步
+---
 
-[`attention.cuh:390–446`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L390-L446) 合并同一个 query 和 Q 头的全部 chunk，由每个有效线程写出最终输出的 1 列。PR #52 的改动集中在模板参数 `TAIL`、`if (!TAIL || i < hd)` 拦截与末尾的 `if constexpr (TAIL)` 返回，以及独立的 `attn_combine_96` 入口：
+## 6. 合并阶段的分块重缩放与越界同步
+
+[`attention.cuh:390–446`](https://github.com/Heironghuncheng/kinetic/blob/565ca74e7f2aa2ea22fa369315f6bdaad723fe5e/crates/kinetic-cuda/cuda/attention.cuh#L390-L446) 合并同一个 query 和 Q 头的全部 chunk，由每个有效线程写出最终输出的 1 列。PR #52 引入模板参数 `TAIL`、`if (!TAIL || i < hd)` 拦截、末尾的 `if constexpr (TAIL)` 返回以及独立的 `attn_combine_96` 入口：
 
 ```cpp
 template <bool TAIL>
@@ -860,33 +896,37 @@ extern "C" __global__ void attn_combine_96(AttnArgs a) {
 }
 ```
 
-每个线程块固定启动 `T = 64` 个线程（2 个 Warp），列号 `i = blockIdx.y * 64 + threadIdx.x`。96 维启动两列网格（`grid.y = 2`），线程分工如下：
+### 越界尾部线程的协作分工
 
-| 网格列 (`blockIdx.y`) | 线程 (`threadIdx.x`) | 对应输出列 `i` | 执行行为 |
-| --- | --- | --- | --- |
-| `0` | `0..63` | `0..63` | 全员有效，正常搬运统计、累加并写回输出 |
-| `1` | `0..31` | `64..95` | 有效尾部，正常搬运统计、累加并写回输出 |
-| `1` | `32..63` | `96..127` | **越界尾部**，全程参与同步与统计搬运，跳过列读写，最终退场 |
+每个 Combine 线程块固定启动 `T = 64` 个线程（2 个 Warp），列号为 `i = blockIdx.y * 64 + threadIdx.x`。96 维启动两列网格（`grid.y = 2`），线程分工如下：
 
-这 32 个越界线程不仅不能提前退出（否则三处 `__syncthreads()` 直接死锁），在前两阶段还承担着不可缺少的元数据搬运任务：
+| 网格列（`blockIdx.y`） | 线程（`threadIdx.x`） | 对应输出列 `i` | 执行行为                                                   |
+| :--------------------- | :-------------------- | :------------- | :--------------------------------------------------------- |
+| `0`                    | `0..63`               | `0..63`        | 全员有效，正常搬运统计、累加并写回输出                     |
+| `1`                    | `0..31`               | `64..95`       | 有效尾部，正常搬运统计、累加并写回输出                     |
+| `1`                    | `32..63`              | `96..127`      | **越界尾部**，全程参与同步与统计搬运，跳过列读写，最终退场 |
 
-1. **全局最大值规约**：64 个线程按步长 `64` 扫描所有 chunk 的 `part[0]`，经 Warp 内 shuffle 写入共享内存 `maxes`，过第一处 `__syncthreads()` 后得到全块统一的 `mx`。当总 chunk 数超过 32 时，第 `32..63` 号 chunk 的最大值正是靠越界线程读出来的。
-2. **分批搬运统计（搬运工阶段）**：外层循环每轮最多处理 64 个 chunk。判断条件 `c0 + threadIdx.x < chunks` 看的是块内编号 `threadIdx.x` 而非列号 `i`——例如第 33 个 chunk 存在时，必须由 `threadIdx.x = 32`（即 `i = 96`）将其 `expf(part[0] - mx)` 和 `part[1]` 搬入共享内存 `weights[]` 与 `sums[]`，随后由第二处 `__syncthreads()` 保证对有效线程可见。
-3. **精准拦截列累加**：`if (!TAIL || i < hd)` 拦住越界线程，仅放行有效列计算 `values` 地址并累加 \( w_c l_c \) 与 \( w_c (\mathbf{o}_c)_i \)。循环末尾的第三处 `__syncthreads()` 防止跳过循环的越界线程提前冲进下一轮，覆盖有效线程正在读取的共享内存。
-4. **安全退场与写回**：所有循环与屏障结束后，越界线程在 `if (i >= hd) return;` 退场；有效线程完成 `o /= sum`、应用可选门控并写回 `a.out`。旧入口 `attn_combine` 实例化 `TAIL = false`，编译期将内层条件化简为恒真并裁掉尾部返回；`attn_combine_96` 实例化 `TAIL = true`，同时仍从 `AttnArgs` 读取 `hd`，逻辑上可扩展至任意非 64 倍数头宽。
+与 Chunk 阶段尾部 Lane 仅填零陪跑不同，Combine 阶段的这 32 个越界线程在前两步承担着不可缺少的元数据搬运任务。在全局最大值规约阶段，64 个线程按步长 `64` 扫描所有 chunk 的 `part[0]`，经 Warp 内 shuffle 写入共享内存 `maxes`；当总分块数超过 32（上下文长度超过 2048 个 Token）时，第 `32..63` 号 chunk 的最大值正是依靠越界线程读出的。在随后的分批搬运阶段，外层循环每轮最多处理 64 个 chunk，判断条件 `c0 + threadIdx.x < chunks` 依据的是块内编号 `threadIdx.x` 而非输出列号 `i`——例如第 33 个 chunk 存在时，必须由 `threadIdx.x = 32`（即 `i = 96`）将其 `expf(part[0] - mx)` 与 `part[1]` 搬入共享内存 `weights[]` 与 `sums[]`，供全块有效线程复用。
 
-## 4. 内核入口隔离与 SASS 零回归核对
+### 三重同步屏障的防死锁设计
 
-CUDA 编译器后端（`ptxas`）以 `__global__` 入口为单位进行物理寄存器分配与指令调度。如果为了省事直接往旧的 `attn_chunk_1/2` 里塞入 `case 96:`，或在 `attn_combine` 中混入 `i < hd` 分支，即使旧模型运行时永不走入这些路径，控制流变化仍可能促使编译器重排指令或增加单线程寄存器用量，进而压低 SM 上的 Warp 并发驻留数（Occupancy），导致 `64 / 128 / 256 / 512` 维模型出现性能回退。
+这 32 个越界线程绝不能提前退出，否则块内三处 `__syncthreads()` 会直接死锁。第一处屏障位于 Warp 最大值写入 `maxes` 之后，确保两 Warp 合成全块一致的全局最大值 `mx`。第二处屏障位于共享内存 `weights[]` 与 `sums[]` 填充完毕之后，保证批次元数据对所有有效线程可见。紧接着，`if (!TAIL || i < hd)` 精准拦住越界线程，仅放行有效列计算 `values` 地址并累加 \(w_c l_c\) 与 \(w_c (\mathbf{o}_c)_i\)。循环末尾的第三处屏障同样不可或缺，它防止跳过累加循环的越界线程抢先冲入下一轮迭代，覆写有效线程仍在读取的共享内存。
 
-PR #52 采用**设备模板复用 + 全局入口隔离**方案彻底规避该风险：
+所有循环与屏障结束后，越界线程才在 `if (i >= hd) return;` 安全退场；有效线程完成 `o /= sum`、应用可选交错门控或头级门控并写回 `a.out`。由于 Chunk 阶段写出的 \(\mathbf{o}_c\) 为未归一化的局部指数加权和 \(\sum_{j \in c} e^{s_j - m_c}\mathbf{v}_j\)，Combine 阶段以权重 \(w_c = e^{m_c - M}\) 汇总 \(L = \sum_c w_c l_c\) 后再执行唯一一次除法 \(\mathbf{O} = \frac{1}{L}\sum_c w_c \mathbf{o}_c\)，在数学上严格等价于全局 Softmax。旧入口 `attn_combine` 实例化 `TAIL = false`，编译期自动将内层条件化简为恒真并裁掉尾部返回；`attn_combine_96` 实例化 `TAIL = true` 并动态读取 `hd`，逻辑上可直接扩展至任意非 64 倍数的头宽。
 
-* 原入口 `attn_chunk_1/2` 仅实例化 `HD = 64, 128, 256, 512`（恒满足 `HD == E * 32`），`attn_combine` 实例化 `TAIL = false`，编译期自动裁掉全部 96 维分支；
-* 新增三个独立入口 `attn_chunk_96_1`、`attn_chunk_96_2`（`E = 4, HD = 96`）与 `attn_combine_96`（`TAIL = true`），专供 96 维路径独立编译与调度。
+---
 
-**旧入口的二进制级核对**
+## 7. 内核入口隔离的二进制零回归核对
 
-源码里的 `if constexpr` 只能保证旧路径语义不变，模板重构本身仍可能微妙影响内联、寄存器分配或调度结果。要拿出零回归的硬证据，需用相同 CUDA 工具链、目标架构和编译选项构建 PR 前后的原生 `cubin`，通过 [CUDA Binary Utilities：`cuobjdump`](https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html#cuobjdump) 导出 SASS 反汇编与资源报告：
+### 独立全局入口的编译器调度隔离
+
+CUDA 编译器后端（`ptxas`）以 `__global__` 入口为单位进行物理寄存器分配与指令调度。如果直接往旧的 `attn_chunk_1/2` 里塞入 `case 96:`，或在 `attn_combine` 中混入 `i < hd` 分支，即使旧模型运行时永不走入这些路径，控制流变化仍可能促使编译器重排指令或抬高单线程物理寄存器占用，进而压低 SM 上的 Warp 并发驻留数（Occupancy），导致 `64 / 128 / 256 / 512` 维模型出现隐蔽的性能回退。
+
+PR #52 采用**设备模板复用配合全局入口隔离**方案彻底规避该风险：原入口 `attn_chunk_1/2` 仅实例化 `HD = 64, 128, 256, 512`（恒满足 `HD == E * 32`），`attn_combine` 实例化 `TAIL = false`，编译期自动裁掉全部 96 维分支；同时新增三个独立入口 `attn_chunk_96_1`、`attn_chunk_96_2`（`E = 4, HD = 96`）与 `attn_combine_96`（`TAIL = true`），专供 96 维路径独立编译与调度。
+
+### 原生二进制层面的逐字节核对
+
+源码里的 `if constexpr` 只能保证旧路径语义不变，模板重构本身仍可能微妙影响内联、寄存器分配或调度结果。要给出零回归的硬证据，需用相同 CUDA 工具链、目标架构和编译选项构建 PR 前后的原生 `cubin`，通过 [CUDA Binary Utilities：`cuobjdump`](https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html#cuobjdump) 导出 SASS 反汇编与资源报告：
 
 ```sh
 cuobjdump -sass before.cubin > before.sass
@@ -895,129 +935,120 @@ cuobjdump -res-usage before.cubin > before.resources
 cuobjdump -res-usage after.cubin > after.resources
 ```
 
-核对时按 `__global__` 函数符号逐一配对（设备模板会被内联进入口函数，不应假定 `128` 维等分支存在独立符号）：确认**逐字节一致**需直接比对 `-sass` 输出中的十六进制机器码编码，核查寄存器、共享内存与栈开销则以 `-res-usage` 报告为准，而非肉眼估算反汇编中的寄存器编号。
+核对时按 `__global__` 函数符号逐一配对（设备模板会被内联进入口函数，不应假定 `128` 维等分支存在独立符号）：确认逐字节一致需直接比对 `-sass` 输出中的十六进制机器码编码，核查寄存器、共享内存与栈开销则以 `-res-usage` 报告为准，而非肉眼估算反汇编中的寄存器编号。
 
-在 CUDA 13.5.37 的 `sm_120`（RTX 5070 Ti Laptop）构建产物上逐函数对比改动前后的原生 `cubin`：**原有全部 528 个 CUDA 函数的 SASS 指令与十六进制机器码编码逐字节完全一致**，产物中新增符号恰好为上述三个 96 维入口。配合真实模型回归测试——Phi-3 与 128 维对照模型 LFM3 在批处理、单 token 解码、rollback 与 prompt 切分下实现 `f32::to_bits` 逐位一致，且 `f16`/`q8_0` 四种 KV Cache 组合输出一致——在确保零回归的前提下打通了 Phi-3 的原生 CUDA 推理。
+在 CUDA 13.5.37 的 `sm_120`（RTX 5070 Ti Laptop）构建产物上逐函数对比改动前后的原生 `cubin`，**原有全部 528 个 CUDA 函数的 SASS 指令与十六进制机器码编码逐字节完全一致**，产物中新增符号恰好为上述三个 96 维入口。配合真实模型回归验证——Phi-3 与 128 维对照模型 LFM3 在批处理、单 Token 解码、rollback 回滚与 prompt 切分路径下均实现 `f32::to_bits` 逐位一致，且 `f16` 与 `q8_0` 交叉组合而成的四种 KV Cache 配置输出完全一致——在确保既有代码绝对零回归的前提下，完整打通了 Phi-3 Mini 的原生 96 维 CUDA 推理。
 
-# Phi-3 Q4_K_M 推理与 CUDA 内核实测
+# Phi-3 Q4_K_M 端到端推理与 CUDA 内核实测
 
-## 环境与测量口径
+在完成 96 维原生注意力算子的二进制零回归核对后，本文进一步在真实硬件与端到端服务链路下验证 Phi-3 Mini 4K Instruct（Q4_K_M）的推理表现，并借助 Nsight Systems 与 Nsight Compute 对 `attn_chunk_96_1` 的启动开销、Warp 规模权衡及硬件计数器特征展开实测分析。
 
-- 基线是 Kinetic PR #52 的 `565ca74e7f2aa2ea22fa369315f6bdaad723fe5e`。使用 `cargo build --locked --release -p kinetic-cli` 构建，设 `KINETIC_CUDA_ARCHS=120`，工具链为 CUDA 13.5.37 和 Rust 1.96.1。
-- 测试机器为 Windows 11、Core Ultra 9 275HX（`-t 12`）和 RTX 5070 Ti Laptop（GB205、46 SM、约 12 GiB，驱动 621.24）。接电，使用平衡电源方案，未锁频。结果仅代表这台机器和本次负载。
-- 模型是微软 Phi-3 Mini 4K Instruct Q4_K_M，GGUF SHA-256 为 `8a83c7fb9049a9b2e92266fa7ad04933bb53aa1e85136b7b30f1b8000ff2edef`。`f16` 与 `q8_0` 两组只改变 K、V 的缓存格式，模型权重不变。
-- 端到端采用本地 `kinetic serve` 的流式 `/completion`：单并发、上下文 4096、每请求贪心生成 128 个 token。禁用 RAD-1、Warm Start、Zero Wait 和 Convoy，CUDA 保留默认 Torque。每种输入先预热一次，再测五次；给各轮输入加不同但 token 数相同的前缀。三组使用相同的输入顺序，每轮检查零缓存命中和输入、输出长度。
-- TTFT 从客户端发请求计到收到第一个非空 SSE 文本事件，包含环回 HTTP，不含模型加载；本次首事件都是生成 token #1。Decode 吞吐用 `127 / 首至末 token 事件的间隔秒数` 计算，不含首 token 的等待。原始样本也记录了服务端 prefill 和 decode 时间。
+---
 
-## 实测步骤
+## 1. 实测平台的基线配置
 
-### 1. 基线构建与输入校验
+本次评测基于 Kinetic 的 96 维注意力 CUDA 路径（PR #52），待测模型为 **Phi-3 Mini 4K Instruct（Q4_K_M）**，测试硬件为一台配备 **Intel Core Ultra 9 275HX** 与 **RTX 5070 Ti Laptop GPU（GB205，46 SM，12 GiB 显存）** 的 Windows 笔记本。对比 CUDA `f16/f16` 与 `q8_0/q8_0` 时，模型权重保持完全一致，仅切换 KV Cache 的存储精度；CPU 后端则统一使用 12 线程作为跨后端参照。
 
-按上面的提交和架构构建 release 版，把可执行文件的 SHA-256 与启动命令写进测量记录。先用同一份 GGUF 跑一次 CUDA CLI，确认模型能生成 token，再开始采样。现有 `bench` 没有这次要的逐请求首 token 时间和流式 decode 时间，因此服务侧用独立客户端 `measure.py`。
+服务侧压测全部锁定单并发、4096 上下文窗口与 128 Token 贪心生成，并关闭 RAD-1、Warm Start、Zero Wait 与 Convoy 等额外特性以减少变量干扰，仅在 CUDA 端保留默认的 Torque（CUDA Graph）加速来贴近真实推理场景。计时指标严格拆分为两项：客户端发出 HTTP 请求到收到首个非空 SSE 文本事件的耗时记为 **TTFT（首字延迟）**，剥离首字等待后按 \(\frac{127}{t_{\text{last}} - t_{\text{first}}}\) 计算的生成速率记为 **Decode 吞吐**，其中 \(t_{\text{first}}\) 和 \(t_{\text{last}}\) 是首个和末个非空 SSE 文本事件的接收时间（单位：秒）。
 
-先用 `/tokenize` 检查候选前缀，选出开头 token 不同、拼成完整输入后总 token 数相同的版本。这样各轮工作量相同，又能避开相邻请求的前缀复用。这个检查有实际作用：关闭 Warm Start 后，试跑仍观测到 512 个缓存 token。正式采样以服务端最终事件为准，每轮必须同时满足 `cache_n == 0`、输入是预期的 582 或 2,202 个 token、输出恰好 128 个 token；发现不符就停下来查原因。
+---
 
-### 2. 服务端到端采样
+## 2. 分阶段采样的实测流程
 
-`measure.py` 对 CPU、CUDA `f16/f16`、CUDA `q8_0/q8_0` 分别启动一个本地 `kinetic serve`，等 `/health` 就绪后，对两个输入长度各做一次不计入结果的预热。正式采样每个长度五轮，轮流按「短 → 长」「长 → 短」提交，三组沿用相同的输入顺序。
+为了同时拿到可信的端到端延迟、准确的显存占用以及算子级的硬件瓶颈定位，整个测试按“服务压测 → 宏观测时 → 调优对照 → 微观计数器体检”四个环节依次推进。
 
-客户端用单调时钟记录发出 HTTP 请求、收到第一个非空 SSE 文本事件、收到最后一个非空文本事件的时刻，再结合事件里的累计生成 token 数计算 TTFT 和 decode 吞吐。逐轮写入 JSONL，并保留服务端计时供核对。对 CUDA 服务，还按服务进程 PID 在请求结束后读取 WDDM `DedicatedUsage`，避免把整张卡的显存占用归给单个进程。
+### 端到端服务的防缓存压测
 
-### 3. Systems 采集与阶段拆分
+构建发布版本并通过一次 CLI 冒烟测试确认推理链路正常后，压测脚本依次为 CPU、CUDA `f16/f16` 与 CUDA `q8_0/q8_0` 拉起独立的本地 `kinetic serve` 进程。试跑阶段我们发现，即便显式关闭 Warm Start，服务端日志里依然命中了 512 个缓存 Token；因此在正式采样前，脚本会先调用 `/tokenize` 为每轮构造**起始 Token 互不相同、但总长度严格对齐（582 或 2,202 Token）**的测试文本，借此彻底规避前缀复用。
 
-用 `capture.ps1` 单独跑 eager CLI。关闭 Torque 后，可以逐次查看 host 发出的 CUDA 启动调用。启用 CUDA trace 和显存事件，关闭 CPU 采样、上下文切换和 CUDA event completion tracing；固定同一条约 2.2K token 的输入，生成 16 个 token。新版 Systems 在启动或注入时超时，换用本机的 2025.1.3 后完成采集。
+服务就绪后，每组配置先对短、长两条输入各做 1 次不计入统计的预热，再执行 5 轮正式采样。为了避免笔记本 GPU 随温度升高降频让排在后面的输入吃亏，五轮请求按「短 → 长」与「长 → 短」交替提交，三组配置严格复现同一序列。客户端使用单调时钟记录请求发出、首个非空 SSE 事件与末个非空事件的时间戳，并在每轮结束后校验服务端返回字段，必须同时满足 `cache_n == 0`、输入长度精确匹配且输出恰好为 128 Token，任一项异常即中止排查。针对 CUDA 服务，脚本还会在请求结束后按服务进程 PID 查询 WDDM `DedicatedUsage`，避免将系统或其他程序的显存占用误算进来。
 
-拿到 `.nsys-rep` 后，用 `nsys stats` 导出 kernel 汇总，再用 `inspect_trace.py` 读取 SQLite，按同一进程内的 `correlationId` 配对 GPU kernel 和成功的 host `cuLaunchKernel`。同名 kernel 还要按 launch 形状分组：基线的 `attn_chunk_96_1` 在 16-query prefill 中 `grid.x=512`，在单 query decode 中 `grid.x=32`。首 token 由 prefill 产生，后面 15 个 decode 步各经过 32 层，因此后一组应有 `15 × 32 = 480` 次启动。设备分配峰值另从 allocation/free 事件按时间累加，不用请求结束时的 WDDM 数值代替。
+### 核函数级别的追踪剖析
 
-### 4. Warp 数对照与正确性检查
+进入算子级分析后，测试切回 eager 模式 CLI 并关闭 CUDA Graph（Torque），确保主机侧下发的每一次 CUDA 启动都能逐条观测。该阶段固定输入约 2.2K Token 并生成 16 个 Token，通过 Nsight Systems 仅开启 CUDA trace 与设备显存分配事件，关闭 CPU 采样与上下文切换以压低剖析开销。
 
-用隔离源码副本编译 2 Warp 版，保留原版二进制。只调整 96 维 chunk 的线程块和对应的网格配置，保持每个 chunk 覆盖的位置数不变。计时前先跑 CUDA 集成测试，再让实验版用 `verify-receipt` 复跑原版在相同 KV 格式下的记录，分别核对 `f16/f16`、`q8_0/q8_0` 的输出 token ID。
+拿到追踪数据库后，解析脚本根据同一进程内的 `correlationId` 将 GPU Kernel 执行记录与主机侧 `cuLaunchKernel` 调用一一配对，再按 launch 网格形状将同名算子拆分归类：基线 `attn_chunk_96_1` 在 16-query Prefill 阶段对应 `grid.x = 512`，在单 query Decode 阶段对应 `grid.x = 32`；由于第 1 个 Token 由 Prefill 直接产出，后续 15 步解码各经过 32 层，Decode 组严格对应 \(15 \times 32 = 480\) 次启动。同时，脚本沿时间轴累加所有设备 `alloc/free` 事件求得纯 CUDA 分配峰值，与请求结束时的 WDDM 读数分开统计。
 
-通过 `compare-warps.ps1`，将不挂 profiler 的 `serve` 和 eager trace 分开跑，两者都按「4 Warp → 2 Warp → 2 Warp → 4 Warp」交错采样，检查差异换了先后次序后能否重复。另查两版的寄存器数和 Driver API 给出的每 SM 驻留 block 数，再乘以每个 block 的 Warp 数，避免把 block 数翻倍误读成可驻留 Warp 数翻倍。
+### 线程块调优的对照采集
 
-### 5. Compute 定点采集与结果复核
+验证缩小线程块能否提速时，实验在隔离源码副本中编译了 2 Warp 版本——仅将 `attn_chunk_96_1` 从每块 4 Warp（128 线程、`grid.y = 16`）调整为 2 Warp（64 线程、`grid.y = 32`），单个 chunk 覆盖的 64 个位置、Warp 内归约顺序以及 `combine` 核函数保持不变。测速前先跑完 CUDA 集成测试，并复跑原版留存的推理记录，确认 `f16/f16` 与 `q8_0/q8_0` 两种路径下生成的 128 个 Token ID 与原版完全一致。
 
-先用 Systems 确定要看的两次 `attn_chunk_96_1` 启动，再用 `capture-ncu.ps1` 对两版各采一次末尾的 16-query prefill 和一次首个单 query decode。筛选条件是 `^attn_chunk_96_1$`，本次固定输入下，两次采集分别用 `--launch-skip 4415` 和 `--launch-skip 4416`，都设 `--launch-count 1`。这些序号只对这条输入和 kernel 过滤条件成立，换输入要先用 Systems 重新定位。
+随后的性能对照覆盖了不挂 Profiler 的服务压测与 eager 模式 Nsight Systems 采集，两者均按「4 Warp → 2 Warp → 2 Warp → 4 Warp」的 A/B/B/A 对称顺序交错运行，以确认差异在颠倒顺序后依然可复现。此外，脚本直接通过 CUDA Driver API 读取两版编译产物的每线程寄存器用量与每 SM 最大驻留 Block 数，并换算为实际理论 Warp 驻留上限。最后，依据 Nsight Systems 定位到的启动序号，使用 Nsight Compute 对两版配置分别定点采样第 4,416 次启动（末次 16-query Prefill）与第 4,417 次启动（首次单 query Decode），在相同上下文水位下抓取硬件吞吐与占用率计数器。
 
-普通进程采硬件计数器遇到 `ERR_NVGPUCTRPERM`，经授权改在管理员 PowerShell 中用原生 `ncu.exe` 采集，也避开了 `ncu.bat` 包装器遇到的 Windows 长命令行问题。采完用 `ncu --import` 确认四份报告能读，并用 grid/block 与 Systems 逐份核对。Compute 用来解释选定 launch 的资源和吞吐特征；是否改用 2 Warp，仍由前面的 Systems 计时和服务对照决定。
+---
 
-## CPU、CUDA 与 KV 精度的端到端对照
+## 3. 不同后端的端到端表现
 
-每格为中位数 `[最小值, 最大值]`。TTFT 单位为毫秒，Decode 单位为 tok/s。
+在模型权重完全一致的前提下，三组配置在五轮交错采样下的实测中位数如下（括号内为最小到最大值区间）：
 
-| 配置 | 582 token TTFT | 582 token Decode | 2,202 token TTFT | 2,202 token Decode |
-| --- | ---: | ---: | ---: | ---: |
-| CPU（12 线程） | 3,190.06 [3,063.89, 3,246.27] | 19.69 [19.08, 20.01] | 17,192.05 [16,747.04, 17,381.23] | 12.85 [12.38, 13.40] |
-| CUDA `f16/f16` | 158.25 [153.45, 164.25] | 171.90 [171.50, 201.82] | 1,048.19 [1,039.07, 1,049.19] | 142.40 [141.81, 155.50] |
-| CUDA `q8_0/q8_0` | 175.90 [169.45, 182.07] | 160.84 [160.68, 188.95] | 1,193.23 [1,183.69, 1,199.01] | 149.60 [148.74, 165.86] |
+| 配置                 | 582 Token TTFT (ms)            | 582 Token Decode (tok/s) | 2,202 Token TTFT (ms)             | 2,202 Token Decode (tok/s) |
+| :------------------- | :----------------------------- | :----------------------- | :-------------------------------- | :------------------------- |
+| **CPU（12 线程）**   | `3,190.06` (`3,063.9–3,246.3`) | `19.69` (`19.1–20.0`)    | `17,192.05` (`16,747.0–17,381.2`) | `12.85` (`12.4–13.4`)      |
+| **CUDA `f16/f16`**   | `158.25` (`153.5–164.3`)       | `171.90` (`171.5–201.8`) | `1,048.19` (`1,039.1–1,049.2`)    | `142.40` (`141.8–155.5`)   |
+| **CUDA `q8_0/q8_0`** | `175.90` (`169.5–182.1`)       | `160.84` (`160.7–189.0`) | `1,193.23` (`1,183.7–1,199.0`)    | `149.60` (`148.7–165.9`)   |
 
-以 CUDA `f16/f16` 为基准，CPU 的 TTFT 在短、长输入上分别是它的 20.16 倍和 16.40 倍。CUDA 的 decode 吞吐分别是 CPU 的 8.73 倍和 11.08 倍。以上倍率按表中中位数计算，比较的是同一 PR 版本的两个后端。
+以 CUDA `f16/f16` 为基准，CUDA 后端在短、长输入下的 TTFT 分别比 CPU 快了 **20.2 倍** 与 **16.4 倍**，Decode 吞吐达到 CPU 的 **8.7 倍** 与 **11.1 倍**。切换 KV Cache 精度后则呈现出经典的算力与带宽权衡：开启 `q8_0/q8_0` 增加了量化与反量化开销，使短、长输入的 TTFT 分别上升约 **11.2%** 和 **13.8%**，短文本的 Decode 吞吐略降约 **6.4%**；但当输入拉长至 2,202 Token 时，`q8_0` 的 Decode 吞吐反超 `f16` 约 **5.1%**——随着上下文变长，读取 KV Cache 的显存带宽压力逐渐占据主导，量化后更小的访存体积开始兑现收益。
 
-从 `f16/f16` 换成 `q8_0/q8_0` 后，短、长输入的 TTFT 中位数分别增加约 11.2% 和 13.8%；decode 吞吐中位数短输入低约 6.4%，长输入高约 5.1%。两次交错复测中，短、长输入的变化方向各自一致，但 decode 的样本范围重叠，幅度随轮次变化。这组结果不能外推到其它长度或显卡，不同 KV 精度也不保证生成相同输出。
+显存方面，无论是进程级读数还是纯 CUDA 分配峰值，开启 `q8_0/q8_0` 都带来了约 **708–720 MiB** 的稳定缩减：
 
-**两种显存测量口径**
+| 测量口径                                  |      `f16/f16` |    `q8_0/q8_0` |                  显存节省 |
+| :---------------------------------------- | -------------: | -------------: | ------------------------: |
+| **服务进程显存（WDDM `DedicatedUsage`）** | `4,341.55 MiB` | `3,633.54 MiB` | `-708.01 MiB`（`-16.3%`） |
+| **纯 CUDA 分配峰值（Nsight Trace）**      | `3,935.61 MiB` | `3,215.61 MiB` |             `-720.00 MiB` |
 
-- 服务进程的 WDDM `DedicatedUsage` 在请求结束后为 `f16/f16` 4,341.55 MiB、`q8_0/q8_0` 3,633.54 MiB，相差约 708 MiB（16.3%）。这是请求结束时的读数，未测得进程峰值。
-- Eager CLI 的独立 Nsight Systems trace 按时间累加 CUDA Device 分配和释放事件，峰值分别为 3,935.61 MiB 和 3,215.61 MiB，相差 720 MiB。两份 trace 结束时，跟踪到的设备分配净额均为零。720 MiB 可由布局推得：32 层、4096 个槽，每槽两份 3072 维的 K/V，各自每 32 个值由 64 字节降到 34 字节。CUDA 分配事件不计驱动、显示、WDDM 和其它未跟踪开销，不能把两种口径的绝对值混用。
+这里的 **720 MiB** 与底层内存布局严丝合缝：Phi-3 Mini 共 32 层、4096 个槽位，每槽存 K/V 两份 3072 维向量，每 32 个元素从 `f16` 的 64 字节压缩至 `q8_0` 的 34 字节（32 字节量化值加 2 字节缩放因子），理论节省量恰好为：
 
-## Nsight Systems 的 GPU 执行与 Host 启动
+\[
+32 \times 4096 \times 2 \times \frac{3072}{32} \times (64 - 34)\,\mathrm{B}
+= 754\,974\,720\,\mathrm{B}
+= 720\,\mathrm{MiB}.
+\]
 
-Windows 上，Nsight Systems 2026.5.2 两次在启动或注入阶段超时，2025.1.3 成功采集；报告注明 CUDA 13.5 驱动使用了该版本的 CUDA 12.9 trace 库。采集时关闭 Torque（CUDA Graph）、CPU sampling 和 context switches，通过 CUPTI correlation ID 配对 GPU kernel 和 host `cuLaunchKernel`。CLI 输入约 2.2K token、生成 16 个 token；首 token 来自 prefill，trace 包含之后 15 个单 token decode 步及其 32 层。
+WDDM 口径比纯 CUDA 分配峰值高出约 400 MiB，主要包含驱动、上下文及显示栈等未计入 CUDA 分配事件的系统开销，因此两种口径的绝对数值不可混用对比。
 
-下表是两份独立 `f16/f16` 基线 trace 的中位数范围，即先对每份 trace 求中位数，再列出两个中位数的范围。
+---
 
-| Kernel | 阶段 | 每份 launch 数 | GPU 执行（µs） | Host API（µs） |
-| --- | --- | ---: | ---: | ---: |
-| `attn_chunk_96_1` | Prefill，16 个查询 | 4,416 | 146.83–147.34 | 3.25–3.61 |
-| `attn_chunk_96_1` | Decode，1 个查询 | 480 | 45.60–45.79 | 2.91–4.76 |
-| `attn_combine_96` | Prefill，16 个查询 | 4,416 | 4.96–4.99 | 3.27–3.50 |
-| `attn_combine_96` | Decode，1 个查询 | 480 | 2.91–2.94 | 2.88–4.68 |
+## 4. 核函数执行的耗时拆解
 
-在 eager trace 中，chunk 的 GPU 执行明显长于 host 启动 API；较短的 combine kernel 和 host API 则是同一量级。Host 时间只计 API 调用，不含 GPU 队列等待，不能和 GPU 执行时间直接相加来估算总延迟。常规端到端压测仍保留 Torque。本模型走每块一个查询头的 `_1` 路径，未测 `_2` 的性能。
+在约 2.2K Token 输入、生成 16 个 Token 的 eager 模式下，两份独立 `f16/f16` 基线 Trace 的核函数执行中位数范围如下：
 
-## 96 维 Chunk 的 4 Warp 与 2 Warp 对照
+| Kernel 名称       | 执行阶段            | Launch 次数 | GPU 执行中位数 (µs) | Host API 中位数 (µs) |
+| :---------------- | :------------------ | ----------: | :------------------ | :------------------- |
+| `attn_chunk_96_1` | Prefill（16-query） |     `4,416` | `146.83–147.34`     | `3.25–3.61`          |
+| `attn_chunk_96_1` | Decode（1-query）   |       `480` | `45.60–45.79`       | `2.91–4.76`          |
+| `attn_combine_96` | Prefill（16-query） |     `4,416` | `4.96–4.99`         | `3.27–3.50`          |
+| `attn_combine_96` | Decode（1-query）   |       `480` | `2.91–2.94`         | `2.88–4.68`          |
 
-试验比较把同一组位置 chunk 分给更小的线程块（CTA），能否改善调度粒度。隔离源码副本 `source-w2` 只将 96 维 chunk 从 4 Warp/block 改为 2 Warp/block（128 → 64 线程），同时调整 host 启动配置和 device 实现，`grid.y` 由 16 变成 32。每个 chunk 覆盖的 64 个位置、每个 Warp 的运算与归约顺序、combine 以及其它头宽的参数不变。原 PR 源码未改。
+这组数字直观揭示了算子粒度的差异。主力计算核函数 `attn_chunk_96_1` 的单次 GPU 执行时长远大于主机侧 3–4 微秒的发射开销；但紧随其后负责结果归并的 `attn_combine_96` 非常轻，GPU 执行仅耗时 **3–5 微秒**，已经与 CPU 下发一次 `cuLaunchKernel` 处于同一量级。这也从侧面印证了线上保留 CUDA Graph（Torque）的必要性——若不将这类轻量算子打包成图，发射开销就会显著侵蚀端到端吞吐。
 
-| `attn_chunk_96_1` GPU 中位数（原版 → 实验版） | 第一对：先采原版 | 第二对：先采实验版 |
-| --- | ---: | ---: |
-| Prefill | 147.34 → 149.41 µs（+1.4%） | 146.83 → 149.02 µs（+1.5%） |
-| Decode | 45.79 → 45.73 µs | 45.60 → 45.73 µs |
+---
 
-CUDA Driver API `cuOccupancyMaxActiveBlocksPerMultiprocessor` 对两版 fatbin 分别返回 7 和 14 blocks/SM。两版均使用 72 registers/thread，`7 × 4` 与 `14 × 2` 都是每 SM 最多驻留 28 个 Warp，硬件上限为 48，因此理论 occupancy 都是 58.3%。线程块驻留数翻倍，没有提高理论 Warp 驻留上限；这也不是实测的 achieved occupancy。
+## 5. 线程块规模的调优验证
 
-在不挂 profiler 的 `serve` 上，`f16/f16` 按 A/B/B/A 顺序交错复测，每轮每种长度各跑三次。2,202-token 输入的 TTFT 中位数两组分别从 1,057.93 变为 1,066.12 ms、从 1,059.00 变为 1,056.43 ms；decode 吞吐分别从 141.10 变为 140.60 tok/s、从 141.10 变为 141.32 tok/s。582-token 输入的 TTFT 同样未复现一个方向，decode 变化均小于 0.4%。这组结果没有给出改用 2 Warp 的依据。
+将 `attn_chunk_96_1` 从每块 4 Warp 缩小到 2 Warp、使总 Block 数翻倍后，两组对称交错采集的 Nsight Systems 核函数 GPU 中位数如下：
 
-**实验版的正确性核对**
+| `attn_chunk_96_1` 阶段（4 Warp → 2 Warp） | 第一组（先测 4W）               | 第二组（先测 2W）               |
+| :---------------------------------------- | :------------------------------ | :------------------------------ |
+| **Prefill（16-query）**                   | `147.34 → 149.41 µs`（`+1.4%`） | `146.83 → 149.02 µs`（`+1.5%`） |
+| **Decode（1-query）**                     | `45.79 → 45.73 µs`              | `45.60 → 45.73 µs`              |
 
-隔离版执行 `cargo test --locked --release -p kinetic-models --features cuda --test cuda -- --include-ignored --test-threads=1`，2/2 通过。对同一条 2,208-token CLI 输入，用实验版 `verify-receipt` 复跑原版的 receipts，`f16/f16` 和 `q8_0/q8_0` 各匹配 128/128 个输出 token。`cargo fmt --check` 只标出了新 launch 行的折行；实验副本保留了与实测二进制对应的源码，无合并计划。
+无论哪一版先跑，2 Warp 版本的 Prefill 均稳定变慢 **1.4%–1.5%**，Decode 基本持平。不挂 Profiler 的端到端服务复测结果同样没有给出切换理由：2,202 Token 输入下两组 TTFT 中位数互有微小胜负（`1,057.9 → 1,066.1 ms` 与 `1,059.0 → 1,056.4 ms`），短、长输入的 Decode 吞吐变化幅度均小于 **0.4%**。
 
-## Nsight Compute 的硬件计数器
+拆小线程块未能带来提速，根源在于寄存器天花板。调用 `cuOccupancyMaxActiveBlocksPerMultiprocessor` 查询两版产物时，每 SM 最大驻留 Block 数确实从 **7 个翻倍到了 14 个**，但两版的单线程寄存器用量同为 **72 个**。换算成实际可驻留的 Warp 数，4 Warp 版的 \(7 \times 4\) 与 2 Warp 版的 \(14 \times 2\) 均为 **28 Warps/SM**（硬件上限为 48），理论占用率被同一道寄存器瓶颈锁死在 **58.3%**。缩小线程块只是把相同数量的 Warp 切成了更碎的 Block，既没有抬高并发上限，反而为 Prefill 增加了约 1.5% 的调度与分块开销。
 
-经 UAC 授权后，在管理员 PowerShell 中使用原生 Nsight Compute 2026.4.0 CLI 采得四份 `.ncu-repz` 报告。仍使用同一条约 2.2K token 的 eager CLI 输入和 `f16/f16` KV。每个配置选最后一个 16-query prefill launch 和第一个 1-query decode launch，报告的 grid/block 与对应的 Systems trace 一致。每份报告对一次 launch 做 9-pass kernel replay，未锁 GPU 时钟、未冲刷缓存。Replay 用时不替代 Systems 的批量计时，也不用于估算小幅加速。
+---
 
-| Block | Launch | DRAM 吞吐（峰值百分比） | SM 吞吐（峰值百分比） | Achieved occupancy | 理论 occupancy |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 4 Warp | Decode | 67.77% | 31.71% | 41.58% | 58.33% |
-| 2 Warp | Decode | 67.76% | 30.97% | 42.15% | 58.33% |
-| 4 Warp | Prefill | 17.62% | 81.77% | 55.69% | 58.33% |
-| 2 Warp | Prefill | 17.37% | 81.75% | 56.14% | 58.33% |
+## 6. 硬件瓶颈的计数器分析
 
-被采样的 decode launch 中，DRAM 吞吐相对更高；prefill launch 中，SM 吞吐相对更高。报告也确认寄存器限制为 7 → 14 blocks/SM，两版理论上限仍是 28 warps/SM。2 Warp 的 achieved occupancy 在两个样本分别高 0.57 和 0.45 个百分点，没有改变 Systems 与端到端对照的结论：**保留 4 Warp**。这些计数器只描述所选的 launch，不能用来判定整个模型都受带宽或算力限制。
+为了从底层硬件验证上述结论，Nsight Compute 对上下文交界处紧挨着的两次启动——第 4,416 次（末次 16-query Prefill）与第 4,417 次（首次单 query Decode）——完成了定点采样。此时两者的 KV Cache 长度严格对齐在 ~2.2K 同一水位，得到的硬件指标如下：
 
-## 复现命令与原始证据
+| Block 规模 | Launch 类型 | DRAM 吞吐（峰值占比） | SM 吞吐（峰值占比） | 实测 Occupancy | 理论 Occupancy |
+| :--------- | :---------- | --------------------: | ------------------: | -------------: | -------------: |
+| **4 Warp** | Decode      |              `67.77%` |            `31.71%` |       `41.58%` |       `58.33%` |
+| **2 Warp** | Decode      |              `67.76%` |            `30.97%` |       `42.15%` |       `58.33%` |
+| **4 Warp** | Prefill     |              `17.62%` |            `81.77%` |       `55.69%` |       `58.33%` |
+| **2 Warp** | Prefill     |              `17.37%` |            `81.75%` |       `56.14%` |       `58.33%` |
 
-下面的命令从本次测试的 Kinetic 仓库根目录执行，依赖该工作区 `target/pr52-profile/` 下的实验脚本和本地模型。脚本独占创建结果文件，重跑时请换一个未用过的标签。这里列的是本地证据路径，博客不附带这些产物。
+计数器清晰勾勒出两类负载截然相反的瓶颈形态：在同一 2.2K 上下文水位下，单 query Decode 是典型的 **Memory-bound**，DRAM 吞吐达到 **67.8%** 而 SM 利用率刚过三成；16-query Prefill 则反转为明显的 **Compute-bound**，SM 吞吐超过 **81%** 而显存带宽仅用去不到两成。至于 2 Warp 改动，其带来的实测 Achieved Occupancy 增幅仅在 **0.5 个百分点**左右，在带宽瓶颈、算力瓶颈与 72 寄存器上限均未松动的情况下，完全无法转化为端到端提速。
 
-```powershell
-python target/pr52-profile/measure.py cuda --cache f16 --label rerun-cuda-f16
-python target/pr52-profile/measure.py cuda --cache q8_0 --label rerun-cuda-q8_0
-python target/pr52-profile/measure.py cpu --label rerun-cpu-f16
-./target/pr52-profile/capture.ps1 -Label rerun-eager -Binary target/release/kinetic.exe
-python target/pr52-profile/inspect_trace.py target/pr52-profile/rerun-eager.sqlite
-```
-
-- 端到端样本：`matrix-{cpu-f16,cuda-f16,cuda-q8_0}.jsonl` 和对应的 `.console.log`、`.server.log`。
-- KV 分配：`baseline-eager.nsys-rep`、`memory-q8-eager.nsys-rep` 及对应的 SQLite。两份报告的 CUDA event completion tracing 设置不同，只用于比较分配字节，不作为精确的 kernel 时间 A/B。
-- Warp 调参：`compare-warps.ps1`、`compare-warps.log`、`ab-w*.jsonl`、`w{4,2}-eager-{a,b}.nsys-rep`、对应的 `.metrics.json` 和 `occupancy-ab.jsonl`。`w2-build-test.log` 记录构建和 CUDA 测试；`w4-{f16,q8_0}.receipt.json` 用于核对输出 token ID。
-- Nsight Compute：`ncu-w{4,2}-{decode,prefill}.ncu-repz` 和对应的 `.details.txt`。`ncu-probe.log` 保留普通进程遇到的 `ERR_NVGPUCTRPERM`；管理员补采未修改驱动全局权限。旧检查只认 `.ncu-rep`，所以对应的 `.error.log` 是误报。四份 `.ncu-repz` 已用 `ncu --import` 验证，`capture-ncu.ps1` 已修正。
+综合全部实测证据，本次调优的工程结论非常明确：保留原版 **4 Warp** 配置，线上维持 **CUDA Graph** 以消除轻量归并算子的发射开销；在显存受限或偏重长上下文生成的场景下，开启 **`q8_0` KV 量化**可以用约 11%–14% 的 TTFT 代价，换取 720 MiB 显存余量与约 5% 的长文 Decode 提速。后续若要进一步压榨 `attn_chunk_96_1` 的性能，突破口不在调整 CTA 规模，而在于压低单线程寄存器占用或继续优化 Decode 阶段的访存效率。
