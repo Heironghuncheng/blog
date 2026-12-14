@@ -3,6 +3,23 @@
 /resources/_gen/
 /.hugo_build.lock
 
+# Local drafts and formatting workspaces
+/.tmp_*/
+/.tmp-*/
+
+# Python tools and local Cloudflare configuration
+__pycache__/
+*.py[cod]
+.venv/
+.wrangler/
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+/cloudflare/thumbnails.json
+
 # OS and editor files
 .DS_Store
 Thumbs.db

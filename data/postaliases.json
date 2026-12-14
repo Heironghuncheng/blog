@@ -1,0 +1,11 @@
+{
+  "marl": "多智能体强化学习 多智能体协作 multi-agent reinforcement learning",
+  "metarl": "元强化学习 meta reinforcement learning",
+  "rl": "强化学习 reinforcement learning",
+  "llm": "大模型 大语言模型 large language model",
+  "agent": "智能体 智能代理",
+  "kinetic": "模型推理 inference 推理引擎",
+  "cuda": "GPU 显卡 并行计算 kernel",
+  "windows": "包管理 软件安装",
+  "pr": "开源贡献 pull request"
+}

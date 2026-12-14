@@ -118,6 +118,8 @@ shareSocial = false # 文章页显示社交分享按钮
 # pinned = "Pinned Posts" # 置顶文章的标签文案
 # pinnedSVGname = "pin" # 置顶文章所用的 SVG 图标名称（需与主题内置图标一致）
 postTopics = ["论文笔记", "工具"] # 文章列表顶部的标签入口
+postSearch = true
+cloudflareBeacon = "ed6756b27a644ded92742532f1424d10" # 仅填写 Web Analytics 公开站点标识，不能填 API Token
 # initialPublish = "Initally Posted on: " # 初次发布提示文案前缀
 # brainMade = ["single","posts"] # 指定显示 Brain Made 标识的页面类型
 # humansTxt = true # 是否生成 humans.txt
@@ -203,6 +205,12 @@ target = "layouts"
 [[module.mounts]]
 source = "assets"
 target = "assets"
+[[module.mounts]]
+source = "static/images/papers"
+target = "assets/images/papers"
+[[module.mounts]]
+source = "static/images/notes"
+target = "assets/images/notes"
 [[module.mounts]]
 source = "data"
 target = "data"

@@ -1,0 +1,70 @@
+{
+  "/zh/posts/pr52-cuda-practice/": {
+    "related": [
+      "/zh/posts/kinetic-pr/"
+    ],
+    "keywords": ""
+  },
+  "/zh/posts/codex-pulse-pr/": {
+    "related": [
+      "/zh/posts/kinetic-pr/"
+    ],
+    "keywords": ""
+  },
+  "/zh/posts/kinetic-pr/": {
+    "related": [
+      "/zh/posts/pr52-cuda-practice/",
+      "/zh/posts/codex-pulse-pr/"
+    ],
+    "keywords": ""
+  },
+  "/zh/posts/exp/": {
+    "related": [],
+    "keywords": ""
+  },
+  "/zh/posts/agent/": {
+    "related": [],
+    "keywords": ""
+  },
+  "/zh/posts/package-managers/": {
+    "related": [],
+    "keywords": ""
+  },
+  "/zh/posts/rad2/": {
+    "related": [],
+    "keywords": ""
+  },
+  "/zh/posts/discovering/": {
+    "related": [],
+    "keywords": ""
+  },
+  "/zh/posts/marl_theory/": {
+    "related": [],
+    "keywords": ""
+  },
+  "/zh/posts/reinforcement-learning/": {
+    "related": [],
+    "keywords": ""
+  },
+  "/zh/posts/eft/": {
+    "related": [
+      "/zh/posts/aga/",
+      "/zh/posts/jaxmarl/"
+    ],
+    "keywords": ""
+  },
+  "/zh/posts/aga/": {
+    "related": [
+      "/zh/posts/jaxmarl/",
+      "/zh/posts/eft/"
+    ],
+    "keywords": ""
+  },
+  "/zh/posts/jaxmarl/": {
+    "related": [
+      "/zh/posts/aga/",
+      "/zh/posts/eft/"
+    ],
+    "keywords": ""
+  }
+}
