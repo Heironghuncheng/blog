@@ -1,0 +1,73 @@
+body {
+  margin: 0;
+  padding: 28px 34px;
+}
+
+.sheet {
+  overflow-wrap: anywhere;
+}
+
+.sheet .header-grid {
+  display: grid;
+}
+
+.sheet header p,
+.sheet h3 {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
+.sheet .profile-photo-slot {
+  object-fit: cover;
+}
+
+@media (max-width: 690px) {
+  body {
+    padding: 18px 14px;
+  }
+
+  .sheet .header-grid {
+    grid-template-columns: minmax(0, 1fr) 60px;
+    gap: 10px;
+    align-items: start;
+  }
+
+  .sheet .profile-photo-slot {
+    width: 60px;
+    height: 80px;
+  }
+
+  .sheet h1 span {
+    display: block;
+    margin: 5px 0;
+  }
+
+  .sheet .edu {
+    grid-template-columns: 4em 1fr;
+    gap: 2px 10px;
+  }
+
+  .sheet .edu > :nth-child(n+3) {
+    grid-column: 2;
+    text-align: left;
+  }
+
+  .sheet h3,
+  .sheet .skills p {
+    display: block;
+  }
+
+  .sheet .meta,
+  .sheet h3 > time,
+  .sheet .skills strong {
+    display: block;
+    text-align: left;
+  }
+
+  .sheet .meta,
+  .sheet time,
+  .sheet .result,
+  .sheet li a {
+    white-space: normal;
+  }
+}

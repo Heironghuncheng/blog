@@ -189,9 +189,7 @@ name = "CV"
 url = "cv/"
 weight = 30
 
-# Mount only the general resumes from the private CV submodule. Keep the
-# virtual cv/ paths stable for the portrait and PDF downloads. Declaring mounts
-# replaces the defaults, so the standard mounts are listed explicitly.
+# Declaring mounts replaces the defaults, so list the standard mounts too.
 [module]
 [[module.mounts]]
 source = "content"
@@ -220,15 +218,24 @@ target = "i18n"
 [[module.mounts]]
 source = "archetypes"
 target = "archetypes"
+
+# Publish only the read-only A3 page and its PDF from the application folder.
+[[module.mounts]]
+source = "cv/简历/投递/A3-blog.html"
+target = "assets/cv/a3.html"
+[[module.mounts]]
+source = "cv/简历/投递/邵鑫泉-山东大学-大模型推理系统与AI-Infra实习.pdf"
+target = "assets/cv/resume.pdf"
 [[module.mounts]]
 source = "cv/简历/通用"
 target = "assets/cv"
+files = ["index-en.html", "resume-en.pdf", "xinquan_shao_bio.png"]
 
 # The CV layout renders the resumes; expose only their relative assets here.
 [[module.mounts]]
 source = "cv/简历/通用"
 target = "static/zh/cv"
-files = ["styles.css", "xinquan_shao_bio.png"]
+files = ["xinquan_shao_bio.png"]
 [[module.mounts]]
 source = "cv/简历/通用"
 target = "static/en/cv"
